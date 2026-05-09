@@ -90,6 +90,7 @@ type RoomEvent =
 
 const roomId = "CATL-4821";
 const channelName = `catl-room-${roomId}`;
+const roomApiPath = `/api/rooms/${roomId}`;
 const emptyUserSnapshot = JSON.stringify({ id: "", name: "" } satisfies StoredUser);
 const defaultLanguageSnapshot = "ar";
 const tierColors = [
@@ -480,6 +481,7 @@ export function TierBoard() {
   const channelRef = useRef<BroadcastChannel | null>(null);
   const boardRef = useRef(getBoardSnapshot({ room, tiers, items, placements }));
   const messagesRef = useRef(messages);
+  const serverVersionRef = useRef(0);
   const sensors = useSensors(useSensor(PointerSensor));
   const activeItem = items.find((item) => item.id === activeId);
   const hasJoined = currentUser.name.trim().length > 0;
@@ -546,6 +548,82 @@ export function TierBoard() {
     );
   }, [language]);
 
+  const applyServerRoom = useCallback(
+    (roomData: {
+      version: number;
+      board: BoardState | null;
+      messages: ChatMessage[];
+      participants: Record<string, Participant>;
+    }) => {
+      if (roomData.version <= serverVersionRef.current) {
+        return;
+      }
+
+      serverVersionRef.current = roomData.version;
+
+      if (roomData.board) {
+        setBoardState(roomData.board);
+        setRoomNameInput(roomData.board.room.name);
+        setTopicInput(roomData.board.room.topic);
+      }
+
+      setMessages(roomData.messages);
+      setParticipants(roomData.participants);
+      setIsConnected(true);
+      markSynced();
+    },
+    [markSynced, setBoardState],
+  );
+
+  const postServerRoom = useCallback(
+    async (patch: {
+      board?: BoardState;
+      message?: ChatMessage;
+      participant?: Participant;
+      leaveUserId?: string;
+    }) => {
+      try {
+        const response = await fetch(roomApiPath, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(patch),
+        });
+
+        if (!response.ok) {
+          throw new Error("Room sync failed");
+        }
+
+        applyServerRoom(await response.json());
+      } catch {
+        setIsConnected(false);
+      }
+    },
+    [applyServerRoom],
+  );
+
+  const fetchServerRoom = useCallback(async () => {
+    try {
+      const response = await fetch(roomApiPath, { cache: "no-store" });
+
+      if (!response.ok) {
+        throw new Error("Room fetch failed");
+      }
+
+      const roomData = await response.json();
+
+      if (!roomData.board) {
+        await postServerRoom({ board: boardRef.current });
+        return;
+      }
+
+      applyServerRoom(roomData);
+    } catch {
+      setIsConnected(false);
+    }
+  }, [applyServerRoom, postServerRoom]);
+
   useEffect(() => {
     boardRef.current = getBoardSnapshot({ room, tiers, items, placements });
   }, [items, placements, room, tiers]);
@@ -582,6 +660,7 @@ export function TierBoard() {
       setIsConnected(true);
       markSynced();
       channel.postMessage({ type: "presence", participant } satisfies RoomEvent);
+      void postServerRoom({ participant });
     };
 
     channel.onmessage = (event: MessageEvent<RoomEvent>) => {
@@ -658,6 +737,7 @@ export function TierBoard() {
     return () => {
       window.clearInterval(heartbeat);
       channel.postMessage({ type: "leave", userId: currentUser.id });
+      void postServerRoom({ leaveUserId: currentUser.id });
       channel.close();
       channelRef.current = null;
     };
@@ -667,16 +747,35 @@ export function TierBoard() {
     hasJoined,
     markSynced,
     moveItem,
+    postServerRoom,
     resetBoard,
     setBoardState,
     voiceEnabled,
   ]);
 
+  useEffect(() => {
+    if (!hasJoined) {
+      return;
+    }
+
+    void fetchServerRoom();
+    const polling = window.setInterval(() => {
+      void fetchServerRoom();
+    }, 1200);
+
+    return () => {
+      window.clearInterval(polling);
+    };
+  }, [fetchServerRoom, hasJoined]);
+
   function broadcastBoard(board?: BoardState) {
+    const nextBoard = board ?? boardRef.current;
+
     channelRef.current?.postMessage({
       type: "board-state",
-      board: board ?? boardRef.current,
+      board: nextBoard,
     } satisfies RoomEvent);
+    void postServerRoom({ board: nextBoard });
     markSynced();
   }
 
@@ -712,6 +811,7 @@ export function TierBoard() {
       type: "sync-request",
       fromUserId: currentUser.id,
     } satisfies RoomEvent);
+    void fetchServerRoom();
     setSaveNotice(language === "ar" ? "تم طلب المزامنة" : "Sync requested");
     markSynced();
   }
@@ -968,6 +1068,7 @@ export function TierBoard() {
       type: "message",
       message,
     } satisfies RoomEvent);
+    void postServerRoom({ message });
     setMessageInput("");
   }
 
